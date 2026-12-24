@@ -9,28 +9,61 @@ def _get_workspace_dir() -> str:
     return wd
 
 def _run_cmd(cmd: list, cwd: str = None, timeout_seconds: float = 300.0) -> str:
-    """Helper function to execute system commands safely with a strict time limit."""
+    """Helper function to execute system commands safely with a strict time limit and STOP cancellation support."""
+    try:
+        from src.core.document_engine import (
+            register_active_process,
+            unregister_active_process,
+            is_execution_cancelled,
+            _terminate_process,
+        )
+    except Exception:
+        register_active_process = None
+        unregister_active_process = None
+        is_execution_cancelled = lambda: False
+        _terminate_process = None
+
+    if is_execution_cancelled():
+        return f"ABORTED: Command {' '.join(cmd)} stopped by user."
+
+    proc = None
     try:
         target_dir = cwd if cwd and os.path.isabs(cwd) else _get_workspace_dir()
-        result = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=target_dir,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             shell=False,
-            timeout=timeout_seconds,
             errors="ignore"
         )
-        if result.returncode == 0:
-            return f"SUCCESS:\n{result.stdout.strip() if result.stdout else '[Empty Output]'}"
+        if register_active_process:
+            register_active_process(proc)
+        stdout, stderr = proc.communicate(timeout=timeout_seconds)
+        if is_execution_cancelled():
+            return f"ABORTED: Command {' '.join(cmd)} stopped by user."
+        if proc.returncode == 0:
+            return f"SUCCESS:\n{stdout.strip() if stdout else '[Empty Output]'}"
         else:
-            return f"ERROR (Exit Code {result.returncode}):\n{result.stderr.strip() if result.stderr else '[Unknown execution error]'}"
+            return f"ERROR (Exit Code {proc.returncode}):\n{stderr.strip() if stderr else '[Unknown execution error]'}"
     except subprocess.TimeoutExpired:
+        if proc is not None:
+            if _terminate_process:
+                _terminate_process(proc)
+            else:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
         return f"TIMEOUT ERROR: Command {' '.join(cmd)} exceeded the configured execution limit of {timeout_seconds / 60.0:.1f} minutes."
     except FileNotFoundError:
         return f"ERROR: System command binary not found. Please verify that the target CLI (e.g., git or ssh) is installed and configured in your system's PATH."
     except Exception as e:
         return f"ERROR: Execution failed. Details: {str(e)}"
+    finally:
+        if proc is not None and unregister_active_process:
+            unregister_active_process(proc)
 
 
 def _get_clamped_timeout(timeout_minutes: float) -> float:
