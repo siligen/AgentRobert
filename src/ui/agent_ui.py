@@ -19,7 +19,63 @@ from src.core.document_engine import DocumentAIEngine
 import src.tools.communication_tools
 from src.tools.communication_tools import fetch_unopened_emails, draft_or_send_email, get_credential, run_push_email_client, run_push_telegram_client, telegram_send_or_draft
 
+import sys
+
+# --- Startup virtual-environment guard ---
+def _is_running_in_virtualenv():
+    """Returns True if the app is running inside a Python virtual environment."""
+    # sys.prefix differs from sys.base_prefix when running in a venv
+    if getattr(sys, 'base_prefix', None) is not None and sys.prefix != sys.base_prefix:
+        return True
+    # VIRTUAL_ENV env var is set by venv activation (virtualenv/conda/uv etc.)
+    if os.environ.get("VIRTUAL_ENV"):
+        return True
+    return False
+
+def _enforce_virtualenv_or_exit():
+    """Blocks startup unless a virtual environment is active.
+
+    Shows a tkinter error dialog when NOT in a venv; on OK the app closes.
+    """
+    root = None
+    try:
+        root = tk.Tk()
+        root.withdraw()  # hidden root; only the message box should be visible
+        if not _is_running_in_virtualenv():
+            messagebox.showerror(
+                "Startup Error",
+                "This application must be run inside a Python virtual "
+                "environment. Please activate your venv and try again."
+            )
+            # User clicked OK -> close the application
+            root.destroy()
+            sys.exit(0)
+    finally:
+        # Ensure no stray windows remain in any path
+        if root is not None:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
 class OllamaChatApp:
+    def _format_duration(self, total_seconds):
+        """Formats a duration in seconds as e.g. '57s', '49m 3s', '10h 2m 1s'. Omits leading units that are zero."""
+        total_seconds = int(total_seconds)
+        if total_seconds < 60:
+            return f"{total_seconds}s"
+        hours = total_seconds // 3600
+        minutes = (total_seconds % 3600) // 60
+        seconds = total_seconds % 60
+        parts = []
+        if hours:
+            parts.append(f"{hours}h")
+        if minutes:
+            parts.append(f"{minutes}m")
+        if seconds or not parts:
+            parts.append(f"{seconds}s")
+        return " ".join(parts)
+
     def __init__(self, root):
         self.root = root
         self.root.title("Agent Robert - Cognitive Local Workspace")
@@ -171,6 +227,13 @@ class OllamaChatApp:
         self.file_status = tk.Label(top_bar, text="No document attached", bg="#121212", fg="#9E9E9E", font=("Arial", 9, "italic"))
         self.file_status.pack(side=tk.RIGHT, padx=5)
 
+        # Ensure window width automatically fits all controls in the middle toolbar
+        self.root.update_idletasks()
+        req_w = max(750, top_bar.winfo_reqwidth() + 40)
+        cur_h = self.root.winfo_height() if self.root.winfo_height() > 1 else 800
+        self.root.geometry(f"{req_w}x{cur_h}")
+        self.root.minsize(req_w, 600)
+
         self.chat_history_html = ""
         self.chat_display = HTMLLabel(
             bottom_pane_frame, 
@@ -246,6 +309,8 @@ class OllamaChatApp:
         
         # UI state update
         self.is_thinking = True
+        if self.engine:
+            self.engine.is_cancelled = False
         self.entry_box.config(state='disabled')
         self.send_button.config(text="🔴 Stop", style="Thinking.TButton")
         
@@ -262,6 +327,8 @@ class OllamaChatApp:
         
         # Update UI state to indicate processing
         self.is_thinking = True
+        if self.engine:
+            self.engine.is_cancelled = False
         self.entry_box.config(state='disabled')
         self.send_button.config(text="🔴 Stop", style="Thinking.TButton")
         
@@ -525,14 +592,25 @@ class OllamaChatApp:
         return result[0]
 
     def ask_internet_permission_ui(self, description):
-        """Thread-safe pop-up dialogue box executed in the main Tkinter thread."""
+        """Thread-safe pop-up dialogue box executed in the main Tkinter thread with a 15-second auto-deny countdown."""
+        if self.engine and getattr(self.engine, "is_cancelled", False):
+            return False
+
         result = [False]
         event = threading.Event()
+        timeout_seconds = 15
 
         def draw_dialog():
+            if event.is_set():
+                return
+            if self.engine and getattr(self.engine, "is_cancelled", False):
+                result[0] = False
+                event.set()
+                return
+
             dialog = tk.Toplevel(self.root)
             dialog.title("🚨 SECURITY FIREWALL ALERT: Network Request")
-            dialog.geometry("600x280")
+            dialog.geometry("600x320")
             dialog.configure(bg="#1E1E1E")
             dialog.transient(self.root)
             dialog.grab_set()
@@ -545,27 +623,72 @@ class OllamaChatApp:
                 text=f"Agent Robert is requesting external connection permission:\n\n\"{description}\"\n\nAllow this external transaction?",
                 bg="#1E1E1E", fg="#E0E0E0", font=("Arial", 11), width=560, justify=tk.LEFT
             )
-            txt.pack(pady=15, padx=20, fill=tk.BOTH, expand=True)
+            txt.pack(pady=(15, 5), padx=20, fill=tk.BOTH, expand=True)
+
+            countdown_lbl = tk.Label(
+                dialog,
+                text=f"⏳ Auto-denying request in {timeout_seconds}s if no response...",
+                bg="#1E1E1E",
+                fg="#FFB74D",
+                font=("Arial", 10, "bold")
+            )
+            countdown_lbl.pack(pady=(0, 10))
 
             btn_frame = tk.Frame(dialog, bg="#1E1E1E")
-            btn_frame.pack(side=tk.BOTTOM, pady=20)
+            btn_frame.pack(side=tk.BOTTOM, pady=15)
+
+            timer_after_id = [None]
+
+            def close_dialog(allowed: bool):
+                if event.is_set():
+                    return
+                if timer_after_id[0] is not None:
+                    try:
+                        dialog.after_cancel(timer_after_id[0])
+                    except Exception:
+                        pass
+                result[0] = allowed
+                event.set()
+                try:
+                    if dialog.winfo_exists():
+                        dialog.destroy()
+                except Exception:
+                    pass
 
             def allow():
-                result[0] = True
-                dialog.destroy()
-                event.set()
+                close_dialog(True)
 
             def deny():
-                result[0] = False
-                dialog.destroy()
-                event.set()
+                close_dialog(False)
+
+            dialog.protocol("WM_DELETE_WINDOW", deny)
 
             # Updated standard tk.Button calls to styled ttk.Button calls for macOS visibility
             allow_btn = ttk.Button(btn_frame, text="✅ Allow Connection", style="Success.TButton", command=allow)
             allow_btn.pack(side=tk.LEFT, padx=10)
 
-            deny_btn = ttk.Button(btn_frame, text="❌ Deny Access", style="Danger.TButton", command=deny)
+            deny_btn = ttk.Button(btn_frame, text=f"❌ Deny Access ({timeout_seconds}s)", style="Danger.TButton", command=deny)
             deny_btn.pack(side=tk.LEFT, padx=10)
+
+            def tick(remaining: int):
+                if event.is_set():
+                    return
+                if self.engine and getattr(self.engine, "is_cancelled", False):
+                    close_dialog(False)
+                    return
+                if remaining <= 0:
+                    self.append_msg("System Guard", "⏱️ Security prompt timed out after 15s with no response. Access automatically denied.", "system")
+                    close_dialog(False)
+                    return
+                try:
+                    if dialog.winfo_exists():
+                        countdown_lbl.config(text=f"⏳ Auto-denying request in {remaining}s if no response...")
+                        deny_btn.config(text=f"❌ Deny Access ({remaining}s)")
+                        timer_after_id[0] = dialog.after(1000, lambda: tick(remaining - 1))
+                except Exception:
+                    close_dialog(False)
+
+            timer_after_id[0] = dialog.after(1000, lambda: tick(timeout_seconds - 1))
 
         self.root.after(0, draw_dialog)
         event.wait()
@@ -658,6 +781,7 @@ class OllamaChatApp:
                     agent["status"] = "Working..."
                     agent["active_since"] = time.time()
                     agent["active_tool"] = None
+                    agent["duration"] = None
                     found = True
                     break
             if not found:
@@ -665,16 +789,19 @@ class OllamaChatApp:
                     "role": role,
                     "status": "Working...",
                     "active_since": time.time(),
-                    "active_tool": None
+                    "active_tool": None,
+                    "duration": None
                 })
             self.append_msg("Orchestrator", f"Agent Robert strictly delegated task to specialized Agent [{role}]: {task}", "orchestrator")
         elif event_type == "spawn_agent_end":
             role = payload.get("role")
+            duration = payload.get("duration")
             for agent in self.system_state["spawned_agents"]:
                 if agent["role"] == role:
                     agent["status"] = "Idle"
                     agent["active_since"] = None
                     agent["active_tool"] = None
+                    agent["duration"] = duration
             self.append_msg("System", f"Agent [{role}] completed task and returned control to Agent Robert.", "system")
         elif event_type == "sub_agent_tool_start":
             role = payload.get("role")
@@ -711,6 +838,13 @@ class OllamaChatApp:
         elif event_type == "rag_notification":
             msg = payload.get("message", "")
             self.append_msg("RAG Manager", msg, "system")
+        elif event_type == "inference_notice":
+            msg = payload.get("message", "")
+            self.append_msg("System Notice", msg, "timeout")
+        elif event_type == "timeout_alert":
+            source = payload.get("source", "System")
+            msg = payload.get("message", "A timeout occurred.")
+            self.append_msg(f"⏱️ Timeout Alert [{source}]", msg, "timeout")
 
         self.zoom_fit()
 
@@ -741,7 +875,7 @@ class OllamaChatApp:
         if view_h <= 1: view_h = 250
         
         num_agents = len(self.system_state.get("spawned_agents", []))
-        nominal_content_width = max(500, num_agents * 220)
+        nominal_content_width = max(500, num_agents * 260)
         
         tools_discovered = self.system_state.get("tools_discovered", {})
         if tools_discovered:
@@ -750,23 +884,96 @@ class OllamaChatApp:
                 caller = t_info["caller"]
                 tools_by_caller.setdefault(caller, []).append(t_info)
             max_tools_under_one = max(len(t_list) for t_list in tools_by_caller.values()) if tools_by_caller else 0
-            nominal_content_width = max(nominal_content_width, max_tools_under_one * 160)
+            nominal_content_width = max(nominal_content_width, max_tools_under_one * 185)
             
-        nominal_content_height = 380  
+        nominal_content_height = 420 if tools_discovered else (290 if num_agents else 220)
         scale_x = view_w / (nominal_content_width + 60)
         scale_y = view_h / (nominal_content_height + 40)
         
-        self.zoom_factor = max(0.35, min(2.5, min(scale_x, scale_y)))
+        # Cap zoom_fit at 1.0 so the orchestrator box stays at its clean nominal size on startup
+        self.zoom_factor = max(0.35, min(1.0, min(scale_x, scale_y)))
         self.update_visualizer()
         
         self.canvas.xview_moveto(0.0)
         self.canvas.yview_moveto(0.0)
 
+    def _fit_canvas_text(self, text: str, font_family: str, base_size: int, font_weight: str, max_width: int, min_size: int = 5):
+        """Returns a scaled font tuple and truncated text guaranteed to fit within max_width."""
+        size = max(min_size, min(24, int(round(base_size * self.zoom_factor))))
+        font_tuple = (font_family, size, font_weight) if font_weight else (font_family, size)
+        if max_width <= 8:
+            return font_tuple, ""
+
+        # Approximate character width for proportional sans-serif fonts (~0.56 * pt size)
+        char_w = max(3.2, size * 0.56)
+        est_width = len(text) * char_w
+        if est_width > max_width and size > min_size:
+            scaled_size = max(min_size, int(size * (max_width / est_width)))
+            size = scaled_size
+            font_tuple = (font_family, size, font_weight) if font_weight else (font_family, size)
+            char_w = max(3.2, size * 0.56)
+
+        max_chars = max(3, int(max_width / char_w))
+        if len(text) > max_chars:
+            text = text[:max(1, max_chars - 2)] + ".."
+        return font_tuple, text
+
+    def _draw_centered_box_lines(self, cx: int, cy: int, half_w: int, half_h: int, lines: list, pad_x: int = 8, pad_y: int = 5):
+        """
+        Renders a vertical stack of text lines centered inside [cx-half_w..cx+half_w, cy-half_h..cy+half_h],
+        automatically scaling line spacing and font sizes so every line fits inside the box without overlap.
+        Each item in `lines` is a tuple: (text, base_pt, weight, color).
+        """
+        if not lines:
+            return
+        avail_w = max(12, 2 * half_w - 2 * pad_x)
+        avail_h = max(12, 2 * half_h - 2 * pad_y)
+        n = len(lines)
+
+        # Compute line slot heights proportional to requested base font sizes
+        base_sum = sum(item[1] for item in lines) or 1
+        raw_heights = [(item[1] / base_sum) * avail_h for item in lines]
+        # Scale down base font sizes if vertical slot height is tighter than line height
+        v_scale = 1.0
+        for item, slot_h in zip(lines, raw_heights):
+            req_line_h = max(6.0, item[1] * self.zoom_factor * 1.28)
+            if req_line_h > slot_h:
+                v_scale = min(v_scale, slot_h / req_line_h)
+
+        curr_y = cy - (avail_h / 2.0)
+        for (raw_text, base_pt, weight, color), slot_h in zip(lines, raw_heights):
+            eff_base = max(4.5, base_pt * v_scale)
+            font_tuple, fitted_text = self._fit_canvas_text(
+                raw_text, "Arial", eff_base, weight, avail_w, min_size=4
+            )
+            line_y = curr_y + (slot_h / 2.0)
+            self.canvas.create_text(
+                cx, line_y,
+                text=fitted_text,
+                fill=color,
+                font=font_tuple,
+                anchor=tk.CENTER
+            )
+            curr_y += slot_h
+
     def update_visualizer(self):
         self.canvas.delete("all")
         
-        v_width = int(1000 * self.zoom_factor)
-        v_height = int(400 * self.zoom_factor)
+        canvas_w = self.canvas.winfo_width()
+        canvas_h = self.canvas.winfo_height()
+        if canvas_w <= 1:
+            canvas_w = self.root.winfo_width() if self.root.winfo_width() > 1 else 750
+        if canvas_h <= 1:
+            canvas_h = 250
+
+        orch_status = self.system_state.get("orchestrator_status", "Idle")
+        orch_active_since = self.system_state.get("orchestrator_active_since")
+        spawned = self.system_state.get("spawned_agents", [])
+        tools_discovered = self.system_state.get("tools_discovered", {})
+
+        is_single_node = (not spawned and not tools_discovered)
+        v_width = canvas_w if is_single_node else max(canvas_w, int(1000 * self.zoom_factor))
+        v_height = canvas_h if is_single_node else max(canvas_h, int(440 * self.zoom_factor))
         center_x = v_width // 2
 
         grid_step = int(50 * self.zoom_factor)
@@ -776,76 +983,62 @@ class OllamaChatApp:
             for grid_y in range(0, v_height, grid_step):
                 self.canvas.create_line(0, grid_y, v_width, grid_y, fill="#181818", width=1)
 
-        orch_status = self.system_state.get("orchestrator_status", "Idle")
-        orch_active_since = self.system_state.get("orchestrator_active_since")
-        spawned = self.system_state.get("spawned_agents", [])
-        tools_discovered = self.system_state.get("tools_discovered", {})
-
         bg_card_idle = "#212121"
         border_idle = "#3C3C3C"
-        
-        f_title_base = max(6, min(24, int(11 * self.zoom_factor)))
-        f_subtitle_base = max(5, min(18, int(8 * self.zoom_factor)))
-        f_timer_base = max(4, min(16, int(7 * self.zoom_factor)))
-        
-        f_title = ("Arial", f_title_base, "bold")
-        f_subtitle = ("Arial", f_subtitle_base, "italic")
-        f_timer = ("Arial", f_timer_base, "bold")
         
         is_orch_active = (orch_status != "Idle" and orch_status != "Ready")
         orch_bg = "#0D47A1" if is_orch_active else bg_card_idle
         orch_border = "#42A5F5" if is_orch_active else border_idle
-        
-        my = int(45 * self.zoom_factor)
-        mw = int(100 * self.zoom_factor)
-        mh = int(32 * self.zoom_factor) 
+
+        master_tokens = self.system_state["token_usage"].get("master", 0)
+        orch_lines = [
+            ("Agent Robert", 11, "bold", "#FFFFFF"),
+            (f"State: {orch_status}", 8, "italic", "#FFB74D" if is_orch_active else "#9E9E9E"),
+            (f"Tokens: {master_tokens}", 8, "bold", "#E0F7FA"),
+        ]
+        if is_orch_active and orch_active_since:
+            elapsed_orch = time.time() - orch_active_since
+            orch_lines.append((f"Active: {self._format_duration(elapsed_orch)}", 7, "bold", "#E0F7FA"))
+
+        mw = int(115 * self.zoom_factor)
+        mh = int((18 + len(orch_lines) * 7) * self.zoom_factor)
+        my = (canvas_h // 2) if is_single_node else int(55 * self.zoom_factor)
         
         self.canvas.create_rectangle(center_x - mw - 5, my - mh + 3, center_x + mw + 5, my + mh + 3, fill="#000000", outline="")
         self.canvas.create_rectangle(center_x - mw, my - mh, center_x + mw, my + mh, fill=orch_bg, outline=orch_border, width=max(1, int(2 * self.zoom_factor)))
         
-        ring_r1 = int(8 * self.zoom_factor)
-        ring_r2 = int(4 * self.zoom_factor)
-        ring_x = center_x - int(80 * self.zoom_factor)
+        ring_r1 = int(7 * self.zoom_factor)
+        ring_r2 = int(3.5 * self.zoom_factor)
+        ring_pad = int(16 * self.zoom_factor)
+        ring_x = center_x - mw + ring_pad
         
         ring_color = "#42A5F5" if is_orch_active else "#9E9E9E"
         if ring_r1 > 1:
             self.canvas.create_oval(ring_x - ring_r1, my - ring_r1, ring_x + ring_r1, my + ring_r1, fill="", outline=ring_color, width=max(1, int(2 * self.zoom_factor)))
             self.canvas.create_oval(ring_x - ring_r2, my - ring_r2, ring_x + ring_r2, my + ring_r2, fill=ring_color, outline="")
 
-        self.canvas.create_text(
-            center_x + int(5 * self.zoom_factor), my - int(12 * self.zoom_factor), 
-            text="Agent Robert", fill="#FFFFFF", font=f_title, width=int(2 * mw * 0.95)
+        text_left_offset = int(10 * self.zoom_factor)
+        self._draw_centered_box_lines(
+            center_x + text_left_offset,
+            my,
+            mw - text_left_offset,
+            mh,
+            orch_lines,
+            pad_x=max(6, int(10 * self.zoom_factor)),
+            pad_y=max(4, int(6 * self.zoom_factor))
         )
-        self.canvas.create_text(
-            center_x + int(5 * self.zoom_factor), my + int(2 * self.zoom_factor), 
-            text=f"State: {orch_status}", fill="#FFB74D" if is_orch_active else "#9E9E9E", font=f_subtitle, width=int(2 * mw * 0.95)
-        )
-        
-        # Display Master Tokens
-        master_tokens = self.system_state["token_usage"].get("master", 0)
-        self.canvas.create_text(
-            center_x + int(5 * self.zoom_factor), my + int(8 * self.zoom_factor), 
-            text=f"Tokens: {master_tokens}", fill="#E0F7FA", font=f_timer, width=int(2 * mw * 0.95)
-        )
-
-        if is_orch_active and orch_active_since:
-            elapsed_m = int((time.time() - orch_active_since) / 60)
-            self.canvas.create_text(
-                center_x + int(5 * self.zoom_factor), my + int(16 * self.zoom_factor), 
-                text=f"Active: {elapsed_m}m", fill="#E0F7FA", font=f_timer, width=int(2 * mw * 0.95)
-            )
 
         start_xa = center_x
-        gap_a = int(180 * self.zoom_factor)
+        gap_a = int(240 * self.zoom_factor)
         agent_positions = {}
+        agent_bottoms = {}
         
-        ay = int(185 * self.zoom_factor)
-        aw = int(85 * self.zoom_factor)
-        ah = int(30 * self.zoom_factor) 
+        ay = int(205 * self.zoom_factor)
+        aw = int(115 * self.zoom_factor)
         
         if spawned:
             num_agents = len(spawned)
-            gap_a = max(int(200 * self.zoom_factor), int((1000 - 100) * self.zoom_factor) // (num_agents + 1))
+            gap_a = max(int(250 * self.zoom_factor), int((1000 - 80) * self.zoom_factor) // (num_agents + 1))
             start_xa = center_x - ((num_agents - 1) * gap_a) // 2
             
             for idx, agent in enumerate(spawned):
@@ -853,6 +1046,25 @@ class OllamaChatApp:
                 agent_positions[agent["role"]] = ax
                 
                 is_sub_active = (agent["status"] != "Idle")
+                agent_role = agent["role"]
+                agent_tokens = self.system_state["token_usage"]["agents"].get(agent_role, 0)
+                stored_duration = agent.get("duration")
+
+                agent_lines = [
+                    (f"Agent - {agent_role}", 10, "bold", "#90CAF9"),
+                    (agent["status"], 8, "italic", "#FFD54F" if is_sub_active else "#CFD8DC"),
+                    (f"Tokens: {agent_tokens}", 8, "bold", "#E8F5E9"),
+                ]
+                if not is_sub_active and stored_duration is not None:
+                    agent_lines.append((f"Duration: {self._format_duration(stored_duration)}", 7, "bold", "#B0BEC5"))
+                    agent_lines.append(("Limit: 30m / 5m inf (2m stall)", 7, "", "#9E9E9E"))
+                if is_sub_active and agent.get("active_since"):
+                    elapsed_sub = time.time() - agent["active_since"]
+                    agent_lines.append((f"Active: {self._format_duration(elapsed_sub)}", 7, "bold", "#E8F5E9"))
+
+                ah = int((18 + len(agent_lines) * 7.5) * self.zoom_factor)
+                agent_bottoms[agent_role] = ay + ah
+
                 path_color = "#4CAF50" if is_sub_active else "#3C3C3C"
                 path_width = max(1, int(2 * self.zoom_factor)) if is_sub_active else 1
                 self.canvas.create_line(center_x, my + mh, ax, ay - ah, fill=path_color, width=path_width)
@@ -863,34 +1075,14 @@ class OllamaChatApp:
                 self.canvas.create_rectangle(ax - aw - 5, ay - ah + 3, ax + aw + 5, ay + ah + 3, fill="#000000", outline="")
                 self.canvas.create_rectangle(ax - aw, ay - ah, ax + aw, ay + ah, fill=abg, outline=aborder, width=max(1, int(2 * self.zoom_factor)))
                 
-                clean_role = agent["role"][:14] + ".." if len(agent["role"]) > 16 else agent["role"]
-                self.canvas.create_text(
-                    ax, ay - int(12 * self.zoom_factor), 
-                    text=f"Agent - {clean_role}", fill="#90CAF9", font=f_title, width=int(2 * aw * 0.95)
-                )
-                self.canvas.create_text(
-                    ax, ay + int(1 * self.zoom_factor), 
-                    text=agent["status"], fill="#FFD54F" if is_sub_active else "#CFD8DC", font=f_subtitle, width=int(2 * aw * 0.95)
-                )
-                
-                # Display Sub-Agent Tokens
-                agent_role = agent["role"]
-                agent_tokens = self.system_state["token_usage"]["agents"].get(agent_role, 0)
-                self.canvas.create_text(
-                    ax, ay + int(8 * self.zoom_factor), 
-                    text=f"Tokens: {agent_tokens}", fill="#E8F5E9", font=f_timer, width=int(2 * aw * 0.95)
+                self._draw_centered_box_lines(
+                    ax, ay, aw, ah, agent_lines,
+                    pad_x=max(5, int(8 * self.zoom_factor)),
+                    pad_y=max(4, int(6 * self.zoom_factor))
                 )
 
-                if is_sub_active and agent.get("active_since"):
-                    elapsed_sub = int((time.time() - agent["active_since"]) / 60)
-                    self.canvas.create_text(
-                        ax, ay + int(15 * self.zoom_factor), 
-                        text=f"Active: {elapsed_sub}m", fill="#E8F5E9", font=f_timer, width=int(2 * aw * 0.95)
-                    )
-
-        ty = int(320 * self.zoom_factor)
-        tw = int(65 * self.zoom_factor)
-        th = int(30 * self.zoom_factor) 
+        ty = int(355 * self.zoom_factor)
+        tw = int(82 * self.zoom_factor)
         
         if tools_discovered:
             active_callers = {"Master"} | {agent["role"] for agent in spawned}
@@ -906,16 +1098,27 @@ class OllamaChatApp:
 
             for caller, t_list in tools_by_caller.items():
                 cx = center_x if caller == "Master" else agent_positions.get(caller, center_x)
-                cy = my + mh if caller == "Master" else ay + ah 
+                cy = (my + mh) if caller == "Master" else agent_bottoms.get(caller, ay + int(35 * self.zoom_factor))
                 
                 num_tools = len(t_list)
-                gap_t = int(130 * self.zoom_factor) 
+                gap_t = int(175 * self.zoom_factor) 
                 start_xt = cx - ((num_tools - 1) * gap_t) // 2
                 
                 for t_idx, t_info in enumerate(t_list):
                     tx = start_xt + t_idx * gap_t
                     is_tool_active = (t_info["status"] == "active")
                     t_name = t_info["tool_name"]
+                    call_count = t_info.get("call_count", 1)
+
+                    tool_lines = [
+                        (t_name, 9, "bold", "#FFFFFF" if is_tool_active else "#9E9E9E"),
+                        (f"Calls: {call_count}", 8, "italic", "#FFE082" if is_tool_active else "#757575"),
+                    ]
+                    if is_tool_active and t_info.get("active_since"):
+                        elapsed_t = time.time() - t_info["active_since"]
+                        tool_lines.append((f"Active: {self._format_duration(elapsed_t)}", 7, "bold", "#E8F5E9"))
+
+                    th = int((16 + len(tool_lines) * 7.5) * self.zoom_factor)
                     
                     line_color = "#FF9800" if is_tool_active else "#2D2D2D"
                     line_width = max(1, int(3 * self.zoom_factor)) if is_tool_active else 1
@@ -924,29 +1127,17 @@ class OllamaChatApp:
                     
                     t_bg = "#E65100" if is_tool_active else "#1A1A1A"
                     t_border = "#FFB74D" if is_tool_active else "#424242"
-                    t_fg = "#FFFFFF" if is_tool_active else "#757575"
                     
                     self.canvas.create_rectangle(tx - tw - 5, ty - th + 3, tx + tw + 5, ty + th + 3, fill="#000000", outline="")
                     self.canvas.create_rectangle(tx - tw, ty - th, tx + tw, ty + th, fill=t_bg, outline=t_border, width=max(1, int(1.5 * self.zoom_factor) if is_tool_active else 1))
                     
-                    clean_tool_name = t_name[:14] + ".." if len(t_name) > 16 else t_name
-                    self.canvas.create_text(
-                        tx, ty - int(12 * self.zoom_factor), 
-                        text=clean_tool_name, fill=t_fg, font=f_title, width=int(2 * tw * 0.95)
+                    self._draw_centered_box_lines(
+                        tx, ty, tw, th, tool_lines,
+                        pad_x=max(4, int(7 * self.zoom_factor)),
+                        pad_y=max(3, int(5 * self.zoom_factor))
                     )
-                    
-                    call_count = t_info.get("call_count", 1)
-                    self.canvas.create_text(
-                        tx, ty + int(1 * self.zoom_factor), 
-                        text=f"Calls: {call_count}", fill="#FFE082" if is_tool_active else "#616161", font=f_subtitle, width=int(2 * tw * 0.95)
-                    )
-                    
-                    if is_tool_active and t_info.get("active_since"):
-                        elapsed_t = int((time.time() - t_info["active_since"]) / 60)
-                        self.canvas.create_text(
-                            tx, ty + int(15 * self.zoom_factor), 
-                            text=f"Active: {elapsed_t}m", fill="#E8F5E9", font=f_timer, width=int(2 * tw * 0.95)
-                        )
+
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
 
     def append_msg(self, sender, text, tag):
         """Appends a message to the chat window using full markdown library support with precise color styling."""
@@ -956,7 +1147,8 @@ class OllamaChatApp:
             "user": "color: #64B5F6; font-family: Arial, sans-serif; font-size: 13px; font-weight: bold;",
             "ai": "color: #81C784; font-family: Arial, sans-serif; font-size: 13px; font-weight: bold;",
             "system": "color: #9E9E9E; font-family: Arial, sans-serif; font-size: 11px; font-style: italic;",
-            "orchestrator": "color: #FFB74D; font-family: Arial, sans-serif; font-size: 12px; font-weight: bold;"
+            "orchestrator": "color: #FFB74D; font-family: Arial, sans-serif; font-size: 12px; font-weight: bold;",
+            "timeout": "color: #FF8A65; font-family: Arial, sans-serif; font-size: 12px; font-weight: bold;"
         }
         style = styles.get(tag, "color: #E0E0E0; font-family: Arial, sans-serif; font-size: 13px;")
         
@@ -965,7 +1157,8 @@ class OllamaChatApp:
             "user": "#64B5F6",
             "ai": "#81C784",
             "system": "#9E9E9E",
-            "orchestrator": "#FFB74D"
+            "orchestrator": "#FFB74D",
+            "timeout": "#FF8A65"
         }
         msg_color = color_map.get(tag, "#E0E0E0")
         
@@ -1111,9 +1304,19 @@ class OllamaChatApp:
         if not self.engine: return
         
         if self.is_thinking:
-            self.append_msg("System", "🔴 Interruption requested. Aborting active pipeline execution...", "system")
-            self.engine.is_cancelled = True
-            self.reenable()
+            self.append_msg("System", "🔴 Interruption requested. Aborting active pipeline and active tool calls...", "system")
+            if hasattr(self.engine, "cancel_execution"):
+                self.engine.cancel_execution()
+            else:
+                self.engine.is_cancelled = True
+            self.send_button.config(text="⏳ Stopping...", state='disabled')
+            # Drain any pending queued tasks so they do not start after cancellation
+            while not self.task_queue.empty():
+                try:
+                    self.task_queue.get_nowait()
+                    self.task_queue.task_done()
+                except queue.Empty:
+                    break
             return
 
         user_text = self.entry_box.get().strip()
@@ -1136,7 +1339,10 @@ class OllamaChatApp:
             return
 
         self.is_thinking = True
-        self.engine.is_cancelled = False 
+        if hasattr(self.engine, "reset_cancellation"):
+            self.engine.reset_cancellation()
+        else:
+            self.engine.is_cancelled = False 
         self.entry_box.delete(0, tk.END)
         self.entry_box.config(state='disabled')
         
@@ -1193,13 +1399,16 @@ class OllamaChatApp:
         """Re-enables UI elements safely from the main Tkinter thread."""
         self.is_thinking = False
         self.entry_box.config(state='normal')
-        self.send_button.config(text="Send", style="Send.TButton")
+        self.send_button.config(text="Send", style="Send.TButton", state='normal')
         self.entry_box.focus()
         if self.system_state["orchestrator_status"] not in ["Idle", "Ready"]:
             self.system_state["orchestrator_status"] = "Ready"
         self.zoom_fit()
 
 if __name__ == "__main__":
+    # Enforce virtual environment BEFORE creating the main window;
+    # exits the app if the user clicks OK on the startup error box.
+    _enforce_virtualenv_or_exit()
     root = tk.Tk()
     app = OllamaChatApp(root)
     root.mainloop()
