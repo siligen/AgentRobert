@@ -20,6 +20,9 @@ The orchestrator delegates a writing request to a specialized document agent, wh
 - Multi-agent orchestration and task delegation
 - Desktop UI for chat, session work, and tool visibility
 - File reading, writing, and document generation
+- Image attachment and vision inspection with a vision-capable Ollama model
+- Streaming model responses with cancellable tool and subprocess execution
+- Specialized skills for document generation, novel creation, Python development, and headless GUI verification
 - Code comprehension, verification, execution, and debugging
 - Git and SSH workflows with approval checks for network-sensitive actions
 - Optional email, Telegram, and WhatsApp integrations
@@ -38,8 +41,24 @@ The orchestrator delegates a writing request to a specialized document agent, wh
 From the repository root:
 
 ```bash
+python -m venv .venv
+```
+
+Activate the virtual environment before installing dependencies or starting the app:
+
+```bash
+# Linux/macOS
+source .venv/bin/activate
+
+# Windows PowerShell
+.venv\Scripts\Activate.ps1
+```
+
+```bash
 python -m pip install -r requirements.txt
 ```
+
+Agent Robert requires an active Python virtual environment and will show a startup error if one is not detected.
 
 ### Choose and download a model
 
@@ -62,7 +81,7 @@ python -m src.ui.agent_ui
 1. Start Ollama and make sure a compatible model is installed.
 2. Launch Agent Robert and select a model from the **Model** menu.
 3. Ask the assistant to perform a task; the orchestrator can delegate specialized work to sub-agents.
-4. Attach files or ask the assistant to work within the configured search space.
+4. Use **Attach File** to add documents or images, or ask the assistant to work within the configured search space. Image attachment requires a vision-capable Ollama model selected in the app.
 5. Review generated outputs and artifacts in the session workspace shown in the app.
 
 ## Integrations
